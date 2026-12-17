@@ -1,0 +1,55 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trace explorer · Stateright Frontends</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.55 system-ui;margin:0 auto;padding:5vw;max-width:1000px;background:#f3f6f6;color:#132943}h1{letter-spacing:-1.6px;font-size:clamp(28px,5vw,46px);margin:4px 0 14px}small{font-weight:750;color:#096d66;letter-spacing:.15em}article{background:white;border:1px solid #d8e2e4;border-radius:16px;padding:clamp(14px,4vw,32px);margin:18px 0}button,select,input{font:inherit;accent-color:#097569;max-width:100%}button,select{border-radius:8px;border:1px solid #b1c3c9;padding:8px;color:inherit;background:white;cursor:pointer}button:disabled{opacity:.45}#steps{display:flex;gap:9px;overflow:auto;padding:15px 0}#steps button{flex-shrink:0;font-size:14px}#steps .cycle{border-color:#a33865}#steps .active{color:white;background:#12675e}#steps .active.cycle{background:#9c2964}#change{font-weight:640;color:#12675e}#states{font:600 20px/1.7 monospace;overflow-wrap:anywhere}#slider{width:100%}.muted{color:#586d7e;font-size:14px}#choose{margin:10px 0}#msg{color:#a53324}label{display:inline-block;margin-right:8px}#edges{white-space:pre-wrap;font-family:monospace;overflow-wrap:anywhere}
+</style>
+<small>STATERIGHT / EVIDENCE</small><h1>Trace explorer</h1>
+<label>Open a local evidence file <input type="file" id="file" accept=".json"></label>
+<div class="muted">Files stay in your browser. Use the offline validator to check the evidence.</div>
+<p id="msg"></p>
+<article><div id="summary"></div>
+<label>Checker <select id="engine"><option value="tl">Stateright-TL</option><option value="upstream">Upstream</option></select></label>
+<label>Query <select id="choose"></select></label>
+<section id="pane"><div id="steps"></div><div id="states"></div>
+<div id="change"></div>
+<input aria-label="Trace position" type="range" min="0" id="slider" value="0"><button id="back">← Back</button> <button id="next">Next →</button>
+<span class="muted" id="position"></span>
+<h3>Enabled actions at this state</h3><div id="edges"></div>
+<p class="muted">State IDs refer to the recorded graph. Green marks the selected prefix step. Magenta marks a repeating cycle. Slot −1 is an implicit stutter.</p></section><p id="note"></p></article>
+<script>
+const by=id=>document.getElementById(id),say=(id,s)=>by(id).textContent=s
+let d=/*EVIDENCE*/null,trace,path=[],ids=[],pos=0
+function select(){
+ const result=d[by('engine').value].results[+by('choose').value]
+ trace=result.trace;by('pane').hidden=!trace;say('note',result.reason||(!trace?'No path accompanies this verdict.':''))
+ if(!trace)return
+ path=[...trace.prefix,...trace.cycle];ids=[trace.start,...path.map(h=>h.to)]
+ by('slider').max=path.length;by('steps').replaceChildren()
+ ids.forEach((id,i)=>{const b=document.createElement('button');b.textContent=i?(path[i-1].action||'stutter')+' → S'+id:'Start S'+id;b.onclick=()=>show(i);if(i>trace.prefix.length)b.className='cycle';by('steps').append(b)})
+ show(0)
+}
+function show(i){
+ pos=i;const s=ids[i],row=d.rows[s],prev=d.rows[ids[Math.max(0,i-1)]],step=path[i-1]
+ say('states',step?'S'+ids[i-1]+' → S'+s+'   ·   '+(step.action||'stutter')+'  ['+step.slot+']':'S'+s+'   ·   Initial state')
+ const diff=(a,b,sign)=>a.truth.filter(j=>!b.truth.includes(j)).map(j=>sign+d.request.nodes[j].name+' #'+j)
+ say('change',[...diff(row,prev,'+ '),...diff(prev,row,'− ')].join('   ')||'True predicates: '+(row.truth.map(j=>d.request.nodes[j].name+' #'+j).join(', ')||'none'))
+ by('slider').value=i;by('back').disabled=!i;by('next').disabled=i===path.length&&!trace.cycle.length
+ say('position',' Step '+i+' of '+path.length+(trace.cycle.length?' · repeats from step '+trace.prefix.length:''))
+ say('edges',row.actions.map((e,k)=>'['+k+'] '+e.name+' → S'+e.to).join('\n')||'Dead end · implicit stutter')
+ ;[...by('steps').children].forEach((b,k)=>b.classList.toggle('active',k===i))
+ const item=by('steps').children[i];by('steps').scrollLeft=item.offsetLeft-by('steps').offsetLeft-30
+}
+function load(x){
+ if(!x||x.format!=='sr-evidence/1'||!x.tl.complete||!x.upstream.complete)throw Error('Choose a complete sr-evidence/1 document.')
+ d=x;say('msg','');say('summary',d.rows.length+' states · '+d.tl.complete.edges+' edges · '+d.request.mode)
+ const q=by('choose');q.replaceChildren()
+ const results=d[by('engine').value].results
+ results.forEach((v,i)=>q.add(new Option((i+1)+' · '+d.request.queries[i].kind+' · '+v.verdict,i)))
+ q.selectedIndex=Math.max(0,results.findIndex(r=>r.verdict==='Violated'));select()
+}
+by('back').onclick=()=>show(pos-1);by('next').onclick=()=>show(pos===path.length?trace.prefix.length+1:pos+1)
+by('slider').oninput=e=>show(+e.target.value);by('choose').onchange=select;by('engine').onchange=()=>load(d)
+by('file').onchange=async e=>{try{load(JSON.parse(await e.target.files[0].text()))}catch(e){say('msg',e.message)}}
+if(d)load(d)
+</script></html>

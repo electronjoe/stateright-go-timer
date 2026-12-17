@@ -1,0 +1,33 @@
+name: Verify Go Runtime Timer (Stateright-TL)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Fetch Stateright v0.3.0 engines
+        run: make engines
+
+      - name: Audit verbatim upstream runtime/time.go fidelity
+        run: make check-fidelity
+
+      - name: Run race-checked Go test suite (leaks, 5-revision matrix, CTL AG EF, mutations)
+        run: make test
+
+      - name: Strict Stateright differential (both) & CTL AG EF verification on CL 621616
+        run: |
+          make verify-final
+          make verify-ctl
+
+      - name: Standalone real-runtime verification on fixed Go toolchain
+        run: make repro-fixed
