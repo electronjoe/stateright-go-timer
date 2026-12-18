@@ -1,0 +1,68 @@
+--- a/src/runtime/time.go
++++ b/src/runtime/time.go
+@@ -93,8 +93,10 @@
+ 	// Reset report an active timer right after Stop reported having
+ 	// stopped it. See go.dev/issue/80760.
+ 	//
+-	// sendSeq is accessed only while holding t.mu.
+-	sendSeq uintptr
++	// sendSeq is stored under t.mu in unlockAndRun, cleared via
++	// CompareAndSwap(seq, 0) under t.sendLock when that firing commits,
++	// and read under both t.mu and t.sendLock in stop/modify.
++	sendSeq atomic.Uintptr
+ }
+ 
+ // init initializes a newly allocated timer t.
+@@ -463,13 +465,16 @@
+ 		// though t.when may be zero. If the send was already
+ 		// voided, the call that voided it reported the timer
+ 		// stopped; it must not be counted again here.
+-		if t.period == 0 && t.isSending.Load() > 0 && t.sendSeq == t.seq {
++		if t.period == 0 && t.isSending.Load() > 0 && t.sendSeq.Load() == t.seq {
+ 			pending = true
+ 		}
+ 
+ 		// Stop any future sends with stale values.
+ 		// See timer.unlockAndRun.
+ 		t.seq++
++		if t.seq == 0 {
++			t.seq = 1
++		}
+ 	}
+ 	t.unlock()
+ 	if !async && t.isChan {
+@@ -570,13 +575,16 @@
+ 		// though t.when may be zero. If the send was already
+ 		// voided, the call that voided it reported the timer
+ 		// stopped; it must not be counted again here.
+-		if oldPeriod == 0 && t.isSending.Load() > 0 && t.sendSeq == t.seq {
++		if oldPeriod == 0 && t.isSending.Load() > 0 && t.sendSeq.Load() == t.seq {
+ 			pending = true
+ 		}
+ 
+ 		// Stop any future sends with stale values.
+ 		// See timer.unlockAndRun.
+ 		t.seq++
++		if t.seq == 0 {
++			t.seq = 1
++		}
+ 	}
+ 	t.unlock()
+ 	if !async && t.isChan {
+@@ -1072,7 +1080,7 @@
+ 		if t.isSending.Add(1) < 0 {
+ 			throw("too many concurrent timer firings")
+ 		}
+-		t.sendSeq = seq
++		t.sendSeq.Store(seq)
+ 	}
+ 
+ 	t.unlock()
+@@ -1118,6 +1126,7 @@
+ 			if t.isSending.Add(-1) < 0 {
+ 				throw("mismatched isSending updates")
+ 			}
++			t.sendSeq.CompareAndSwap(seq, 0)
+ 		}
+ 
+ 		if t.seq != seq {

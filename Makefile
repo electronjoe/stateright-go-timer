@@ -6,10 +6,10 @@ FRONTENDS_REV := 1e12dfcf3b85
 export PATH := $(BIN_DIR):$(PATH)
 
 .PHONY: all engines check-engines generate check-fidelity verify verify-matrix \
-	verify-final verify-ctlstar verify-history evidence test repro-go123 \
+	verify-final verify-cas-fix verify-ctlstar verify-history evidence test repro-go123 \
 	repro-fixed repro-80760 clean
 
-all: check-engines check-fidelity test verify-final verify-ctlstar verify-history repro-fixed
+all: check-engines check-fidelity test verify-final verify-cas-fix verify-ctlstar verify-history repro-fixed
 
 engines: $(BIN_DIR)/stateright-engine $(BIN_DIR)/stateright-history $(BIN_DIR)/stateright-upstream $(BIN_DIR)/stateright-both
 
@@ -63,41 +63,54 @@ verify: check-engines
 verify-final: check-engines
 	go run ./cmd/verify -rev cl621616 -scenario stop_race_69312,stop_race_heap_69312,reset_race_69312,stop_recv_race_3way,reset_recv_race_3way,select_unblock_heap_race,ticker_concurrent_69880,timer_reset_concurrent_69969 -backend both -strict
 
-# Strict native Stateright-TL v0.4 CTL* gate on CL 621616 across all 10 scenarios.
+# Strict differential gate on proposed CL 811520 + CAS fix across ALL 12 scenarios + CTL*!
+verify-cas-fix: check-engines
+	go run ./cmd/verify -rev cl811520cas -scenario all -backend both -strict
+	go run ./cmd/verify -rev cl811520cas -scenario all -ctlstar-only -strict
+
+# Strict native Stateright-TL v0.4 CTL* gate on CL 621616 across all 12 scenarios.
 verify-ctlstar: check-engines
 	go run ./cmd/verify -rev cl621616 -scenario all -ctlstar-only -strict
 
-# Bounded linearizability history check via tools/histories.py + stateright-history.
-# Expects exit code 1 (linearizability violation for open #80760 on cl621616).
+# Bounded linearizability history check via tools/histories.py + stateright-history:
+#   - cl621616: expects exit code 1 (detects open #80760 linearizability violation)
+#   - cl811520cas: expects exit code 0 (233/233 linearizable paths, 0 violations)
 verify-history: check-engines
 	mkdir -p $(ROOT)/build/hist
-	rm -f $(ROOT)/build/hist/cl621616__seq_stop_stop_80760.json
+	rm -f $(ROOT)/build/hist/cl621616__seq_stop_stop_80760.json $(ROOT)/build/hist/cl811520cas__seq_stop_stop_80760.json
 	go run ./cmd/verify -rev cl621616 -scenario seq_stop_stop_80760 -backend both -record-dir $(ROOT)/build/hist
 	@python3 tools/histories.py $(ROOT)/build/hist/cl621616__seq_stop_stop_80760.json tools/seq_stop_stop_events.json --max-paths 2000 --check $(BIN_DIR)/stateright-history >/dev/null; \
 	rc=$$?; \
 	if [ $$rc -eq 1 ]; then \
 		echo "OK: stateright-history independently detected linearizability violation (open golang/go#80760 on cl621616)"; \
 	else \
-		echo "FAIL: expected stateright-history exit 1, got $$rc" >&2; exit 1; \
+		echo "FAIL: expected stateright-history exit 1 on cl621616, got $$rc" >&2; exit 1; \
 	fi
+	go run ./cmd/verify -rev cl811520cas -scenario seq_stop_stop_80760 -backend both -record-dir $(ROOT)/build/hist -strict
+	python3 tools/histories.py $(ROOT)/build/hist/cl811520cas__seq_stop_stop_80760.json tools/seq_stop_stop_events.json --max-paths 2000 --check $(BIN_DIR)/stateright-history >/dev/null
+	@echo "OK: stateright-history verified 100% linearizability (0 violations) on cl811520cas"
 
 # Regenerate all SR_RECORD JSON traces and interactive HTML explorers (verified by tools/evidence.py).
 evidence: check-engines
 	rm -f evidence/*.json evidence/*.html
-	go run ./cmd/verify -rev go1230   -scenario stop_race_69312              -backend both -record-dir evidence
-	go run ./cmd/verify -rev go1230   -scenario stop_race_heap_69312         -backend both -record-dir evidence
-	go run ./cmd/verify -rev go1230   -scenario reset_race_69312             -backend both -record-dir evidence
-	go run ./cmd/verify -rev cl611496 -scenario ticker_concurrent_69880      -backend both -record-dir evidence
-	go run ./cmd/verify -rev cl620136 -scenario timer_reset_concurrent_69969 -backend both -record-dir evidence
-	go run ./cmd/verify -rev cl621616 -scenario seq_stop_stop_80760          -backend both -record-dir evidence
-	go run ./cmd/verify -rev cl621616 -scenario seq_stop_reset_80760         -backend both -record-dir evidence
-	python3 tools/inspect_trace.py evidence/go1230__stop_race_69312.json              --html evidence/go1230_stop_race_69312.html
-	python3 tools/inspect_trace.py evidence/go1230__stop_race_heap_69312.json         --html evidence/go1230_stop_race_heap_69312.html
-	python3 tools/inspect_trace.py evidence/go1230__reset_race_69312.json             --html evidence/go1230_reset_race_69312.html
-	python3 tools/inspect_trace.py evidence/cl611496__ticker_concurrent_69880.json    --html evidence/cl611496_ticker_69880.html
-	python3 tools/inspect_trace.py evidence/cl620136__timer_reset_concurrent_69969.json --html evidence/cl620136_timer_reset_69969.html
-	python3 tools/inspect_trace.py evidence/cl621616__seq_stop_stop_80760.json        --html evidence/cl621616_seq_stop_stop_80760.html
-	python3 tools/inspect_trace.py evidence/cl621616__seq_stop_reset_80760.json       --html evidence/cl621616_seq_stop_reset_80760.html
+	go run ./cmd/verify -rev go1230   -scenario stop_race_69312                     -backend both -record-dir evidence
+	go run ./cmd/verify -rev go1230   -scenario stop_race_heap_69312                -backend both -record-dir evidence
+	go run ./cmd/verify -rev go1230   -scenario reset_race_69312                    -backend both -record-dir evidence
+	go run ./cmd/verify -rev cl611496 -scenario ticker_concurrent_69880             -backend both -record-dir evidence
+	go run ./cmd/verify -rev cl620136 -scenario timer_reset_concurrent_69969        -backend both -record-dir evidence
+	go run ./cmd/verify -rev cl621616 -scenario seq_stop_stop_80760                 -backend both -record-dir evidence
+	go run ./cmd/verify -rev cl621616 -scenario seq_stop_reset_80760                -backend both -record-dir evidence
+	go run ./cmd/verify -rev cl811520 -scenario cl811520_multifire_stop_after_recv  -backend both -record-dir evidence
+	go run ./cmd/verify -rev cl811520 -scenario cl811520_multifire_reset_after_recv -backend both -record-dir evidence
+	python3 tools/inspect_trace.py evidence/go1230__stop_race_69312.json                       --html evidence/go1230_stop_race_69312.html
+	python3 tools/inspect_trace.py evidence/go1230__stop_race_heap_69312.json                  --html evidence/go1230_stop_race_heap_69312.html
+	python3 tools/inspect_trace.py evidence/go1230__reset_race_69312.json                      --html evidence/go1230_reset_race_69312.html
+	python3 tools/inspect_trace.py evidence/cl611496__ticker_concurrent_69880.json             --html evidence/cl611496_ticker_69880.html
+	python3 tools/inspect_trace.py evidence/cl620136__timer_reset_concurrent_69969.json        --html evidence/cl620136_timer_reset_69969.html
+	python3 tools/inspect_trace.py evidence/cl621616__seq_stop_stop_80760.json                 --html evidence/cl621616_seq_stop_stop_80760.html
+	python3 tools/inspect_trace.py evidence/cl621616__seq_stop_reset_80760.json                --html evidence/cl621616_seq_stop_reset_80760.html
+	python3 tools/inspect_trace.py evidence/cl811520__cl811520_multifire_stop_after_recv.json  --html evidence/cl811520_multifire_stop_after_recv.html
+	python3 tools/inspect_trace.py evidence/cl811520__cl811520_multifire_reset_after_recv.json --html evidence/cl811520_multifire_reset_after_recv.html
 
 # Race-checked Go test suite: leaks, 5-revision x 10-scenario matrix (both + CTL*),
 # symmetry bisimulation audit, stateright-history oracle, and negative-control mutations.

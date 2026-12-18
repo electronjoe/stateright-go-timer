@@ -16,6 +16,8 @@ import (
 	"github.com/electronjoe/stateright-go-timer/internal/rt/cl617497"
 	"github.com/electronjoe/stateright-go-timer/internal/rt/cl620136"
 	"github.com/electronjoe/stateright-go-timer/internal/rt/cl621616"
+	"github.com/electronjoe/stateright-go-timer/internal/rt/cl811520"
+	"github.com/electronjoe/stateright-go-timer/internal/rt/cl811520cas"
 	"github.com/electronjoe/stateright-go-timer/internal/rt/go1230"
 	"github.com/electronjoe/stateright-go-timer/internal/rtshim"
 )
@@ -133,6 +135,26 @@ func TestFiveRevisionHistoricalMatrix(t *testing.T) {
 		{cl621616.Factory, TimerResetConcurrent69969, true, "", true, ""},
 		{cl621616.Factory, SeqStopStop80760, false, "SecondStopMustReturnFalse", true, ""},
 		{cl621616.Factory, SeqStopReset80760, false, "ResetAfterStopMustReturnFalse", true, ""},
+
+		// Pending Gerrit CL 811520 (PR #80762): fixes 1-firing #80760, YET FAILS 2-firing post-recv Stop()/Reset()!
+		{cl811520.Factory, StopRace69312, true, "", true, ""},
+		{cl811520.Factory, ResetRace69312, true, "", true, ""},
+		{cl811520.Factory, SeqStopStop80760, true, "", true, ""},
+		{cl811520.Factory, SeqStopReset80760, true, "", true, ""},
+		{cl811520.Factory, CL811520MultiFireStopAfterRecv, false, "StopAfterRecvMustReturnFalse", true, ""},
+		{cl811520.Factory, CL811520MultiFireResetAfterRecv, false, "ResetAfterRecvMustReturnFalse", true, ""},
+
+		// Proposed CL 811520 + CAS fix (atomic.Uintptr sendSeq cleared on commit): 100% GREEN across all bugs!
+		{cl811520cas.Factory, StopRace69312, true, "", true, ""},
+		{cl811520cas.Factory, StopRaceHeap69312, true, "", true, ""},
+		{cl811520cas.Factory, ResetRace69312, true, "", true, ""},
+		{cl811520cas.Factory, SelectUnblockHeapRace, true, "", true, ""},
+		{cl811520cas.Factory, TickerConcurrent69880, true, "", true, ""},
+		{cl811520cas.Factory, TimerResetConcurrent69969, true, "", true, ""},
+		{cl811520cas.Factory, SeqStopStop80760, true, "", true, ""},
+		{cl811520cas.Factory, SeqStopReset80760, true, "", true, ""},
+		{cl811520cas.Factory, CL811520MultiFireStopAfterRecv, true, "", true, ""},
+		{cl811520cas.Factory, CL811520MultiFireResetAfterRecv, true, "", true, ""},
 	}
 
 	for _, tc := range cases {
@@ -302,6 +324,25 @@ func TestBoundedHistoryLinearizabilityOracle(t *testing.T) {
 	text := string(out)
 	if !strings.Contains(text, `"violated"`) && !strings.Contains(text, `"Violated"`) && !strings.Contains(text, `"ok": false`) && !strings.Contains(text, `"ok":false`) {
 		t.Fatalf("expected linearizability violation report in stateright-history output, got:\n%s", text)
+	}
+
+	// Positive control: proposed cl811520cas fix MUST pass stateright-history with exit code 0 (0/233 violations).
+	fixRecPath := filepath.Join(tmpDir, "cl811520cas__seq_stop_stop_80760.json")
+	fixSc := SeqStopStop80760(cl811520cas.Factory)
+	if _, _, err := RunScenario(ctx, fixSc, sr.Both, fixRecPath, false); err != nil {
+		t.Fatalf("RunScenario(cl811520cas): %v", err)
+	}
+	fixCmd := exec.CommandContext(
+		ctx,
+		"python3",
+		filepath.Join(root, "tools", "histories.py"),
+		fixRecPath,
+		filepath.Join(root, "tools", "seq_stop_stop_events.json"),
+		"--max-paths", "2000",
+		"--check", histBin,
+	)
+	if fixOut, err := fixCmd.CombinedOutput(); err != nil {
+		t.Fatalf("expected stateright-history exit 0 on cl811520cas, got err=%v\noutput:\n%s", err, string(fixOut))
 	}
 }
 

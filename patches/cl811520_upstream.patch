@@ -1,0 +1,173 @@
+From 5141137119a863a866ee7dc94a2d42e813f4fc1b Mon Sep 17 00:00:00 2001
+From: 耗子 <haozi@loli.email>
+Date: Thu, 06 Aug 2026 16:18:18 +0000
+Subject: [PATCH] runtime: only count an in-flight timer send as pending once
+
+unlockAndRun increments isSending and publishes when=0 while holding
+t.mu, but acquires t.sendLock only after releasing t.mu. If the firing
+goroutine is descheduled between the two locks, both a Stop and a Reset
+can complete inside the gap. Stop observes isSending>0, voids the send
+by incrementing seq, and correctly returns true: the send will never
+be delivered. But a subsequent Reset (or Stop) observes isSending
+still >0 and counts the same voided send again, so Reset reports an
+active timer immediately after Stop reported having stopped it.
+Pooled timers check exactly this invariant and break.
+
+Record the seq value that unlockAndRun snapshots for the send, and
+have stop and modify treat the in-flight send as pending only while
+that snapshot still matches t.seq. Once a stop or reset voids the
+send, later calls see the seq mismatch and no longer count it.
+
+Fixes #80760
+
+Change-Id: I756ebe7d558c4491644db2e1b7a6d7cbfd275eea
+GitHub-Last-Rev: 810bc43d8e749b7aab73e38f8ff8f2379cdc5ae3
+GitHub-Pull-Request: golang/go#80762
+---
+
+diff --git a/src/runtime/time.go b/src/runtime/time.go
+index 6c569b5..90ec866 100644
+--- a/src/runtime/time.go
++++ b/src/runtime/time.go
+@@ -120,6 +120,18 @@
+ 	// isSending is decremented only when t.sendLock is held.
+ 	// isSending is read only when both t.mu and t.sendLock are held.
+ 	isSending atomic.Int32
++
++	// sendSeq is the t.seq value snapshotted by unlockAndRun for the
++	// send accounted for in isSending. The stop/reset code uses it to
++	// tell whether that in-flight send is still valid: an earlier stop
++	// or reset will have incremented t.seq, voiding the send and
++	// reporting the timer stopped at that point. Without it, stop and
++	// reset would each count the same voided send as pending, making
++	// Reset report an active timer right after Stop reported having
++	// stopped it. See go.dev/issue/80760.
++	//
++	// sendSeq is accessed only while holding t.mu.
++	sendSeq uintptr
+ }
+ 
+ // init initializes a newly allocated timer t.
+@@ -493,18 +505,21 @@
+ 	t.when = 0
+ 
+ 	if t.isChan {
++		// If there is a send in progress that has not been voided
++		// by an earlier stop or reset (its seq snapshot still
++		// matches t.seq), incrementing seq below is going to
++		// prevent that send from actually happening. That means
++		// that we should return true: the timer was stopped, even
++		// though t.when may be zero. If the send was already
++		// voided, the call that voided it reported the timer
++		// stopped; it must not be counted again here.
++		if t.period == 0 && t.isSending.Load() > 0 && t.sendSeq == t.seq {
++			pending = true
++		}
++
+ 		// Stop any future sends with stale values.
+ 		// See timer.unlockAndRun.
+ 		t.seq++
+-
+-		// If there is currently a send in progress,
+-		// incrementing seq is going to prevent that
+-		// send from actually happening. That means
+-		// that we should return true: the timer was
+-		// stopped, even though t.when may be zero.
+-		if t.period == 0 && t.isSending.Load() > 0 {
+-			pending = true
+-		}
+ 	}
+ 	t.unlock()
+ 	if t.isChan {
+@@ -619,18 +634,21 @@
+ 	}
+ 
+ 	if t.isChan {
++		// If there is a send in progress that has not been voided
++		// by an earlier stop or reset (its seq snapshot still
++		// matches t.seq), incrementing seq below is going to
++		// prevent that send from actually happening. That means
++		// that we should return true: the timer was stopped, even
++		// though t.when may be zero. If the send was already
++		// voided, the call that voided it reported the timer
++		// stopped; it must not be counted again here.
++		if oldPeriod == 0 && t.isSending.Load() > 0 && t.sendSeq == t.seq {
++			pending = true
++		}
++
+ 		// Stop any future sends with stale values.
+ 		// See timer.unlockAndRun.
+ 		t.seq++
+-
+-		// If there is currently a send in progress,
+-		// incrementing seq is going to prevent that
+-		// send from actually happening. That means
+-		// that we should return true: the timer was
+-		// stopped, even though t.when may be zero.
+-		if oldPeriod == 0 && t.isSending.Load() > 0 {
+-			pending = true
+-		}
+ 	}
+ 	t.unlock()
+ 	if t.isChan {
+@@ -1140,6 +1158,7 @@
+ 		if t.isSending.Add(1) < 0 {
+ 			throw("too many concurrent timer firings")
+ 		}
++		t.sendSeq = seq
+ 	}
+ 
+ 	t.unlock()
+diff --git a/src/time/sleep_test.go b/src/time/sleep_test.go
+index 11018eb..8e66e3d 100644
+--- a/src/time/sleep_test.go
++++ b/src/time/sleep_test.go
+@@ -837,6 +837,48 @@
+ 	wg.Wait()
+ }
+ 
++// Test that Reset does not report an active timer once Stop has reported
++// the timer stopped, or once the timer's value has been received. This
++// used to happen when the timer's expiry raced with Stop: the in-flight
++// send that Stop had already voided was counted again by Reset.
++// Issue #80760.
++func TestStopThenResetResult(t *testing.T) {
++	start := make(chan struct{})
++	var wg sync.WaitGroup
++	const N = 1000
++	wg.Add(N)
++	for range N {
++		go func() {
++			defer wg.Done()
++			<-start
++			for j := 0; j < 100; j++ {
++				timer1 := NewTimer(1 * Millisecond)
++				timer2 := NewTimer(1 * Millisecond)
++				var loser *Timer
++				select {
++				case <-timer1.C:
++					loser = timer2
++				case <-timer2.C:
++					loser = timer1
++				}
++				if loser.Stop() {
++					if loser.Reset(1 * Hour) {
++						t.Errorf("Reset returned true right after Stop returned true")
++					}
++				} else {
++					<-loser.C
++					if loser.Reset(1 * Hour) {
++						t.Errorf("Reset returned true after Stop returned false and the value was received")
++					}
++				}
++				loser.Stop()
++			}
++		}()
++	}
++	close(start)
++	wg.Wait()
++}
++
+ // Test having a large number of goroutines wake up a ticker simultaneously.
+ // This used to trigger a crash when run under x/tools/cmd/stress.
+ func TestMultiWakeupTicker(t *testing.T) {

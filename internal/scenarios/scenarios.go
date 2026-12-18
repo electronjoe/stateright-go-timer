@@ -75,7 +75,7 @@ func ctlStarCanAlwaysComplete() sr.Property[SimState] {
 		done.Eventually().Exists().Always().ForAll())
 }
 
-// AllForRevision constructs all 10 verification scenarios for a given upstream
+// AllForRevision constructs all 12 verification scenarios for a given
 // runtime/time.go revision.
 func AllForRevision(f rt.Factory) []Scenario {
 	return []Scenario{
@@ -89,6 +89,8 @@ func AllForRevision(f rt.Factory) []Scenario {
 		TimerResetConcurrent69969(f),
 		SeqStopStop80760(f),
 		SeqStopReset80760(f),
+		CL811520MultiFireStopAfterRecv(f),
+		CL811520MultiFireResetAfterRecv(f),
 	}
 }
 
@@ -1114,6 +1116,125 @@ func SeqStopReset80760(f rt.Factory) Scenario {
 		},
 		CTLStarProperties: []sr.Property[SimState]{
 			ctlStarResetNoStaleEver(),
+			ctlStarIsSendingDrainable(),
+		},
+	}
+}
+
+// CL811520MultiFireStopAfterRecv tests a single sequential owner executing:
+//
+//	_ = t.Reset(now) // re-arms gen-2 while gen-1 unlockAndRun is paused before sendLock
+//	<-t.C            // gen-2 fires via maybeRunChan, delivers, and is received!
+//	ok := t.Stop()   // MUST return false: gen-2 was ALREADY received from <-t.C!
+//
+// Pending upstream Gerrit CL 811520 (PR #80762) records `t.sendSeq = seq` under t.mu
+// in unlockAndRun but never clears `t.sendSeq` when gen-2 commits under t.sendLock.
+// Because gen-1 is still paused before lock(&t.sendLock), `t.isSending.Load() == 1 > 0`
+// AND `t.sendSeq (2) == t.seq (2)` both remain true AFTER `<-t.C` returns — causing
+// `t.Stop()` to falsely return true!
+func CL811520MultiFireStopAfterRecv(f rt.Factory) Scenario {
+	return cl811520MultiFireAfterRecv(f, false)
+}
+
+// CL811520MultiFireResetAfterRecv tests the Reset variant of the exact same
+// 2-firing bug in pending Gerrit CL 811520 (`t.Reset(now); <-t.C; t.Reset(future)`),
+// directly violating CL 811520's own TestStopThenResetResult comment ("Reset does
+// not report an active timer ... once the timer's value has been received").
+func CL811520MultiFireResetAfterRecv(f rt.Factory) Scenario {
+	return cl811520MultiFireAfterRecv(f, true)
+}
+
+func cl811520MultiFireAfterRecv(f rt.Factory, useReset bool) Scenario {
+	scenName := "cl811520_multifire_stop_after_recv"
+	opLabel := "Stop()"
+	propName := "StopAfterRecvMustReturnFalse"
+	if useReset {
+		scenName = "cl811520_multifire_reset_after_recv"
+		opLabel = "Reset(500)"
+		propName = "ResetAfterRecvMustReturnFalse"
+	}
+
+	h := Harness{
+		Revision: f.Meta.Name,
+		Scenario: scenName,
+		Factory:  f,
+		Build: func(f rt.Factory) (*rtshim.Scheduler, rt.Instance, StepFunc, FinalizeFunc) {
+			sched := rtshim.NewScheduler(100)
+			inst := f.New(sched)
+			sched.SetSetupContext()
+			inst.CreateChanTimer(100, 0) // gen-1 due at now=100
+			sched.ClearSetupContext()
+
+			var r1Done, r1Val, recvDone, op2Done, op2Val bool
+			var recvVal uintptr
+
+			fire1 := sched.AddThread("fire1", func() {
+				inst.MaybeRunChan()
+			})
+			sched.AddThread("owner", func() {
+				// 1. Re-arm timer for gen-2 at now=100 (due immediately).
+				r1Val = inst.Reset(100, 0)
+				r1Done = true
+				// 2. Receive gen-2 from t.C (triggers maybeRunChan -> unlockAndRun for seq=2).
+				recvVal, recvDone = inst.ChanRecv(true)
+				// 3. Immediately call Stop() or Reset(500) AFTER receiving gen-2's value.
+				// Because the timer already fired and was received, this MUST return false!
+				if useReset {
+					op2Val = inst.Reset(500, 0)
+				} else {
+					op2Val = inst.Stop()
+				}
+				op2Done = true
+			})
+
+			fin := func(_ *rtshim.Scheduler, _ rt.Instance, st *SimState) {
+				st.RunnersTotal = 1
+				if fire1.Status == rtshim.ThreadDone {
+					st.RunnersDone = 1
+				}
+				st.ResetDone = r1Done
+				st.ResetResult = r1Val
+				st.RecvDone = recvDone
+				st.RecvGotValue = recvDone
+				st.RecvValSeq = uint64(recvVal)
+				st.SecondOpDone = op2Done
+				st.SecondOpResult = op2Val
+				if op2Done && op2Val {
+					st.Diagnostic = fmt.Sprintf(
+						"VIOLATION (pending CL 811520 bug): %s returned TRUE right after gen-2 was delivered and received via <-t.C (stale fire1 kept isSending=%d > 0 while sendSeq==t.seq==%d was never cleared on commit)",
+						opLabel, st.Timer.IsSending, st.Timer.Seq,
+					)
+				}
+			}
+			return sched, inst, defaultThreadStepFunc(), fin
+		},
+	}
+
+	return Scenario{
+		Name:        scenName,
+		Description: fmt.Sprintf("Single-owner `Reset(now); <-t.C; %s` vs paused gen-1 fire — catches 2-firing sendSeq bug in pending Gerrit CL 811520", opLabel),
+		Revision:    f.Meta,
+		Model:       h.BuildModel(),
+		Limits:      sr.Limits{States: 50000, Edges: 200000},
+		Properties: []sr.Property[SimState]{
+			sr.Invariant("NoRuntimeThrow", func(s SimState) bool {
+				return s.Timer.ThrowMsg == ""
+			}),
+			sr.Invariant("NoDeadlock", func(s SimState) bool {
+				return !s.Deadlocked
+			}),
+			sr.Invariant(propName, func(s SimState) bool {
+				if !s.SecondOpDone {
+					return true
+				}
+				return !s.SecondOpResult
+			}),
+			sr.AlwaysReachable("AlwaysCanComplete", func(s SimState) bool {
+				return s.AllDone
+			}),
+		},
+		CTLStarProperties: []sr.Property[SimState]{
+			ctlStarCanAlwaysComplete(),
 			ctlStarIsSendingDrainable(),
 		},
 	}

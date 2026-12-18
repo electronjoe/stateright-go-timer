@@ -52,9 +52,25 @@ REVISIONS = [
     {
         "pkg": "cl621616",
         "upstream": "time_cl621616.go",
-        "label": "CL 621616 (final fix: atomic.Int32 isSending counter)",
+        "label": "CL 621616 (final #69312 fix: atomic.Int32 isSending counter)",
         "commit": "6a49f81edc7aa8aa12e26a1a0ed8819a3e5c7b5e",
-        "notes": "Switches isSending from atomic.Uint8 bitmask to atomic.Int32 counter; resolves #69312, #69880, and #69969.",
+        "notes": "Switches isSending from atomic.Uint8 bitmask to atomic.Int32 counter; resolves #69312, #69880, and #69969, but still hits open Go 1.24-1.27 bug #80760.",
+        "is_sending_expr": "inst.tt.isSending.Load()",
+    },
+    {
+        "pkg": "cl811520",
+        "upstream": "time_cl811520.go",
+        "label": "Pending CL 811520 / PR #80762 (plain sendSeq uintptr)",
+        "commit": "cl811520-ps1-5141137119",
+        "notes": "Pending upstream fix for #80760: adds plain sendSeq uintptr checked against t.seq, fixing single-firing #80760 but leaving a 2-firing bug when an older voided unlockAndRun keeps isSending > 0 after a newer firing is delivered and received.",
+        "is_sending_expr": "inst.tt.isSending.Load()",
+    },
+    {
+        "pkg": "cl811520cas",
+        "upstream": "time_cl811520_cas_fix.go",
+        "label": "Proposed CL 811520 + CAS fix (sendSeq atomic.Uintptr cleared on commit)",
+        "commit": "proposed-cl811520-cas",
+        "notes": "Refines CL 811520 by storing sendSeq as atomic.Uintptr and clearing it via CompareAndSwap(seq, 0) under t.sendLock; passes all 12 scenarios including #69312, #69880, #69969, #80760, and the 2-firing CL 811520 counterexample.",
         "is_sending_expr": "inst.tt.isSending.Load()",
     },
 ]

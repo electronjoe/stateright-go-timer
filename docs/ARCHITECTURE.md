@@ -18,17 +18,19 @@ We separate verification cleanly into **two complementary layers**:
 
 ### Layer A — Verbatim `src/runtime/time.go` under Cooperative Stateright-TL v0.4 (`internal/rt/*`, `internal/rtshim/`)
 1. **Zero logic edits to `runtime/time.go`:**
-   We snapshot the exact upstream `src/runtime/time.go` at all 5 historical commits in `upstream/`:
+   We snapshot the exact `src/runtime/time.go` across all 7 revisions in `upstream/`:
    - `go1.23.0` (`d0051be847`)
    - CL `611496` (`2ebaff4890`)
    - CL `617497` (`ce60f70374`)
    - CL `620136` (`48849e0866`)
    - CL `621616` (`6a49f81edc`)
+   - Pending Gerrit CL `811520` / PR `#80762` (`5141137119` hunks applied to `cl621616`)
+   - Proposed `cl811520cas` (`patches/cl811520_cas_fix.patch`: `sendSeq atomic.Uintptr` + `CompareAndSwap(seq, 0)`)
    `tools/gen_revisions.py` generates `internal/rt/<rev>/time_upstream.go` by changing **only**:
    - `package runtime` → `package <rev>`
    - 3 internal stdlib import paths (`internal/abi`, `internal/runtime/atomic`, `runtime/internal/sys`) → `internal/rtshim/{abi,atomic,sys}`
    - 8 runtime-only `//go:` compiler directives (`linkname`, `systemstack`, `nowritebarrierrec`, `yeswritebarrierrec`)
-   `make check-fidelity` (`tools/check_fidelity.py`) enforces that **0 lines of Go code or logic differ** across all 6,886 lines.
+   `make check-fidelity` (`tools/check_fidelity.py`) enforces that **0 lines of Go code or logic differ** across all 9,687 lines.
 
 2. **Cooperative single-turn scheduler (`internal/rtshim/sched.go`):**
    - Strictly one simulated runtime goroutine executes at a time (verified race-free under `go test -race`).

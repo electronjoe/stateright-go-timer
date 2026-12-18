@@ -30,9 +30,10 @@ jobs:
       - name: Run race-checked Go test suite (leaks, 5-rev matrix, CTL*, symmetry audit, history oracle, mutations)
         run: make test
 
-      - name: Strict differential (both + AG EF) and CTL* verification on CL 621616
+      - name: Strict differential (both + AG EF), CTL*, and history oracle verification
         run: |
           make verify-final
+          make verify-cas-fix
           make verify-ctlstar
           make verify-history
 

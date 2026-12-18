@@ -12,10 +12,10 @@ import (
 // Meta describes this verbatim upstream Go runtime/time.go revision.
 var Meta = rt.RevisionMeta{
 	Name:        "cl621616",
-	Label:       "CL 621616 (final fix: atomic.Int32 isSending counter)",
+	Label:       "CL 621616 (final #69312 fix: atomic.Int32 isSending counter)",
 	Commit:      "6a49f81edc7aa8aa12e26a1a0ed8819a3e5c7b5e",
 	UpstreamRef: "upstream/time_cl621616.go",
-	Notes:       "Switches isSending from atomic.Uint8 bitmask to atomic.Int32 counter; resolves #69312, #69880, and #69969.",
+	Notes:       "Switches isSending from atomic.Uint8 bitmask to atomic.Int32 counter; resolves #69312, #69880, and #69969, but still hits open Go 1.24-1.27 bug #80760.",
 }
 
 // Factory constructs an isolated execution instance for cl621616.

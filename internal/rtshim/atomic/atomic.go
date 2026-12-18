@@ -50,3 +50,17 @@ func (u *Int64) CompareAndSwap(old, new int64) bool {
 	}
 	return false
 }
+
+type Uintptr struct {
+	v uintptr
+}
+
+func (u *Uintptr) Load() uintptr   { return u.v }
+func (u *Uintptr) Store(v uintptr) { u.v = v }
+func (u *Uintptr) CompareAndSwap(old, new uintptr) bool {
+	if u.v == old {
+		u.v = new
+		return true
+	}
+	return false
+}
