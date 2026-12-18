@@ -1,0 +1,26 @@
+{
+  "kind": "register",
+  "initial": 1,
+  "actions": {
+    "stop1_invoke": {"invoke": 1, "op": "write", "value": 0},
+    "stop1_return_true": {"return": 1},
+    "stop1_return_false": {"return": 1},
+    "stop2_invoke": {"invoke": 2, "op": "read"},
+    "stop2_return_true": {"return": 2, "value": 1},
+    "stop2_return_false": {"return": 2, "value": 0},
+    "runner:init": null,
+    "runner:lock:t.mu": null,
+    "runner:wait_lock:t.mu": null,
+    "runner:lock:t.sendLock": null,
+    "runner:wait_lock:t.sendLock": null,
+    "runner:lock:c.lock": null,
+    "runner:wait_lock:c.lock": null,
+    "owner:lock:t.sendLock": null,
+    "owner:wait_lock:t.sendLock": null,
+    "owner:lock:t.mu": null,
+    "owner:wait_lock:t.mu": null,
+    "owner:timerchandrain": null,
+    "owner:lock:c.lock": null,
+    "owner:wait_lock:c.lock": null
+  }
+}

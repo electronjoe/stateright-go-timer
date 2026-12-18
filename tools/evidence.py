@@ -37,6 +37,11 @@ def replay(request, rows, query, result):
     root = query["root"]
     if query["kind"] != "ltl":
         require(not trace["cycle"], "unexpected cycle")
+        if query["kind"] == "ctlstar":
+            # Only the failing initial vertex is reported. A linear path
+            # cannot certify a branching-time violation.
+            require(not trace["prefix"] and result["verdict"] == "Violated", "bad CTL* root")
+            return
         if query["kind"] == "recover":
             todo = [s]
             seen = {s}
@@ -84,6 +89,9 @@ def replay(request, rows, query, result):
         op = node["op"]
         if op == "state":
             v = {j for j, s in enumerate(states) if i in rows[s]["truth"]}
+        elif op in ("exists", "forall"):
+            # Mixed batch. Quantified expressions cannot occur below LTL.
+            v = set()
         elif op == "step":
             v = {j for j, a in enumerate(edges) if i in a["truth"]}
         else:

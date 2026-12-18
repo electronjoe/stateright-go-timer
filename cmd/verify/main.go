@@ -17,12 +17,12 @@ import (
 
 func main() {
 	revFlag := flag.String("rev", "all", "upstream revision: all, go1230, cl611496, cl617497, cl620136, cl621616")
-	scenarioFlag := flag.String("scenario", "all", "scenario name or 'all'")
+	scenarioFlag := flag.String("scenario", "all", "comma-separated scenario names or 'all'")
 	backendFlag := flag.String("backend", "both", "backend: tl, upstream, or both")
 	recordDir := flag.String("record-dir", "", "optional directory to write SR_RECORD JSON files")
 	timeoutSec := flag.Int("timeout", 120, "per-scenario timeout in seconds")
 	strictFlag := flag.Bool("strict", false, "exit non-zero if any property is Violated or Inconclusive")
-	ctlOnlyFlag := flag.Bool("ctl-only", false, "only run scenarios that define CTL AG EF properties")
+	ctlStarOnlyFlag := flag.Bool("ctlstar-only", false, "run native Stateright-TL v0.4 CTL* properties only (forces -backend tl)")
 	summaryOnly := flag.Bool("summary", false, "print compact summary matrix at the end")
 	flag.Parse()
 
@@ -37,6 +37,9 @@ func main() {
 	default:
 		fmt.Fprintf(os.Stderr, "unknown backend %q\n", *backendFlag)
 		os.Exit(2)
+	}
+	if *ctlStarOnlyFlag {
+		backend = sr.TL
 	}
 
 	var revs []rt.Factory
@@ -53,6 +56,13 @@ func main() {
 		}
 	}
 
+	scenFilter := map[string]bool{}
+	if *scenarioFlag != "all" {
+		for _, name := range strings.Split(*scenarioFlag, ",") {
+			scenFilter[strings.TrimSpace(name)] = true
+		}
+	}
+
 	type cell struct {
 		status string
 		states int
@@ -66,14 +76,14 @@ func main() {
 		matrix[rf.Meta.Name] = map[string]cell{}
 		allScens := scenarios.AllForRevision(rf)
 		for _, sc := range allScens {
-			if *scenarioFlag != "all" && *scenarioFlag != sc.Name {
+			if len(scenFilter) > 0 && !scenFilter[sc.Name] {
 				continue
 			}
-			if *ctlOnlyFlag && len(sc.CTLProperties) == 0 {
+			if *ctlStarOnlyFlag && len(sc.CTLStarProperties) == 0 {
 				continue
 			}
 			matched++
-			if len(revs) == 0 || rf.Meta.Name == revs[0].Meta.Name {
+			if rf.Meta.Name == revs[0].Meta.Name {
 				scenNames = append(scenNames, sc.Name)
 			}
 			recPath := ""
@@ -85,7 +95,7 @@ func main() {
 				recPath = filepath.Join(*recordDir, fmt.Sprintf("%s__%s.json", rf.Meta.Name, sc.Name))
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
-			rep, elapsed, err := scenarios.RunScenario(ctx, sc, backend, recPath)
+			rep, elapsed, err := scenarios.RunScenario(ctx, sc, backend, recPath, *ctlStarOnlyFlag)
 			cancel()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "ERROR running %s/%s: %v\n", rf.Meta.Name, sc.Name, err)
@@ -96,9 +106,14 @@ func main() {
 			}
 			status := "PASS"
 			for _, r := range rep.Results {
-				if r.Verdict == sr.Violated || r.Verdict == sr.Inconclusive {
+				if r.Verdict == sr.Violated {
 					failures++
 					status = fmt.Sprintf("FAIL(%s)", r.Name)
+					break
+				}
+				if r.Verdict == sr.Inconclusive {
+					failures++
+					status = fmt.Sprintf("INCONC(%s)", r.Name)
 					break
 				}
 			}
@@ -118,15 +133,15 @@ func main() {
 	fmt.Println("\n==================== REVISION x SCENARIO MATRIX ====================")
 	fmt.Printf("%-10s", "REVISION")
 	for _, sn := range scenNames {
-		fmt.Printf(" | %-28s", sn)
+		fmt.Printf(" | %-30s", sn)
 	}
 	fmt.Println()
-	fmt.Println(strings.Repeat("-", 10+len(scenNames)*31))
+	fmt.Println(strings.Repeat("-", 10+len(scenNames)*33))
 	for _, rf := range revs {
 		fmt.Printf("%-10s", rf.Meta.Name)
 		for _, sn := range scenNames {
 			c := matrix[rf.Meta.Name][sn]
-			fmt.Printf(" | %-28s", fmt.Sprintf("%s [%d]", c.status, c.states))
+			fmt.Printf(" | %-30s", fmt.Sprintf("%s [%d]", c.status, c.states))
 		}
 		fmt.Println()
 	}

@@ -2,10 +2,10 @@
 
 ## 1. Why Go's `runtime/time.go` Differs from Single-Threaded Protocol Verification
 
-In single-threaded protocol libraries (such as `librdkafka` or `etcd-io/raft`), Stateright's `Next(state)` can invoke pure state-machine transitions directly on a replayed struct. By contrast, [`golang/go#69312`](https://github.com/golang/go/issues/69312) and its follow-up regressions (`#69880`, `#69969`) are **multi-thread lock and atomic interleaving bugs inside Go's `package runtime`** (`src/runtime/time.go`):
+In single-threaded protocol libraries (such as `librdkafka` or `etcd-io/raft`), Stateright's `Next(state)` can invoke pure state-machine transitions directly on a replayed struct. By contrast, [`golang/go#69312`](https://github.com/golang/go/issues/69312), its two follow-up crash regressions ([`#69880`](https://github.com/golang/go/issues/69880), [`#69969`](https://github.com/golang/go/issues/69969)), and the still-open Go 1.24–1.27 double-counting bug ([`#80760`](https://github.com/golang/go/issues/80760)) are **multi-thread lock and atomic interleaving bugs inside Go's `package runtime`** (`src/runtime/time.go`):
 
-- `(*timer).unlockAndRun` acquires `t.mu`, copies `(f, arg, seq)`, clears `t.when = 0` (or advances `t.when` for tickers), updates `isSending` (in CL 611496+), releases `t.mu`, **[preemption window]**, acquires `t.sendLock`, checks `t.seq != seq`, and calls `sendTime(c, seq)` (which locks `c.lock`).
-- `(*timer).stop` and `(*timer).modify` acquire `t.sendLock`, acquire `t.mu`, compute `pending`, bump `t.seq++`, release `t.mu`, and call `timerchandrain(c)` (`stop` releases `t.sendLock` before draining; `modify` drains before releasing `t.sendLock`).
+- `(*timer).unlockAndRun` acquires `t.mu`, copies `(f, arg, seq)`, clears `t.when = 0` (or advances `t.when` for tickers), updates `isSending` (in CL 611496+), releases `t.mu`, **[preemption window]**, acquires `t.sendLock`, decrements/clears `isSending`, checks `t.seq != seq`, and calls `sendTime(c, seq)` (which locks `c.lock`).
+- `(*timer).stop` and `(*timer).modify` acquire `t.sendLock`, acquire `t.mu`, compute `pending`, bump `t.seq++`, check `isSending.Load() > 0`, release `t.mu`, and call `timerchandrain(c)` (`stop` releases `t.sendLock` before draining; `modify` drains before releasing `t.sendLock`).
 - `chanrecv` calls `c.timer.maybeRunChan()` outside `c.lock`, then locks `c.lock`, calling `blockTimerChan(c)` / `unblockTimerChan(c)` when parking/waking.
 
 Directly compiling Stateright yield hooks *inside* a custom-built `GOROOT/src/runtime` runs into two severe obstacles:
@@ -14,9 +14,9 @@ Directly compiling Stateright yield hooks *inside* a custom-built `GOROOT/src/ru
 
 ## 2. Our Hybrid Solution (Verbatim `runtime/time.go` + Deterministic Cooperative Seam)
 
-We separate the problem cleanly into **two complementary layers**:
+We separate verification cleanly into **two complementary layers**:
 
-### Layer A — Verbatim `src/runtime/time.go` under Cooperative Stateright-TL (`internal/rt/*`, `internal/rtshim/`)
+### Layer A — Verbatim `src/runtime/time.go` under Cooperative Stateright-TL v0.4 (`internal/rt/*`, `internal/rtshim/`)
 1. **Zero logic edits to `runtime/time.go`:**
    We snapshot the exact upstream `src/runtime/time.go` at all 5 historical commits in `upstream/`:
    - `go1.23.0` (`d0051be847`)
@@ -37,13 +37,25 @@ We separate the problem cleanly into **two complementary layers**:
    - `throw(msg)` cleanly unwinds the throwing thread and records `ThrowMsg` on the Stateright state so `NoRuntimeThrow` immediately reports the exact counterexample trace.
    - `Scheduler.Abort()` cleanly unwinds and joins all goroutines after every Stateright `Next(state)` replay (`TestNoGoroutineLeaks` asserts zero goroutine leaks).
 
-3. **Soundness of State Keys (Avoid Stack-Local False Merging):**
-   - For the 2- and 3-thread `#69312` race scenarios (`stop_race_69312`, `stop_race_heap_69312`, `reset_race_69312`, `stop_recv_race_3way`), goroutines carry stack-local variables across yield points (e.g., `stop()`'s local `pending` and `unlockAndRun()`'s local `seq`). Two schedules can temporarily have identical `(ThreadPoints, TimerSnapshot)` while holding different stack-local `pending` values! Therefore, these scenarios use the exact schedule prefix (`Steps`) as the canonical Stateright key—100% sound with zero possibility of unsound state merging.
-   - For the 9-runner concurrency scenarios (`ticker_concurrent_69880`, `timer_reset_concurrent_69969`), runners are dispatched in canonical index order and drained FIFO. Because `isSending`'s overflow condition (`sys.TrailingZeros8(^v) == 8`) depends solely on the popcount of set bits (`started - done`), merging by `(started, resets, done, when, throw)` is an exact bisimulation that collapses the Catalan tree from >30,000 states to 55 / 99 states.
+3. **Stateright-TL v0.4 / `stateright-frontends@1e12dfcf3b` Capabilities Used:**
+   - **Differential `CTL AG EF` (`sr.AlwaysReachable`) on `stateright-both`:** Both `stateright-tl` and upstream `stateright` cross-check `AlwaysCanComplete` and report matching finite prefixes to deadlock traps.
+   - **Native nested `CTL*` (`sr.CTLStar`) on `stateright-tl`:**
+     - `AG (stop_returned_false -> AF value_delivered)` (`CTLStar_StopFalseGuaranteesDelivery`)
+     - `AG (stop_returned_true -> AG (chan_q == 0 && consumed == 0))` (`CTLStar_StopTrueNeverLeavesStale`)
+     - `AG (reset_done -> AG chan_q == 0)` (`CTLStar_NoStaleEverAfterReset`)
+     - `AG (isSending > 0 -> EF isSending == 0)` (`CTLStar_IsSendingAlwaysDrainable`)
+     - `AG EF AllDone` (`CTLStar_AlwaysCanComplete`)
+   - **Bounded Linearizability History Oracle (`tools/histories.py` + `stateright-history`):**
+     - Projects `seq_stop_stop_80760`'s recorded `sr-evidence/1` graph onto a 1-bit linearizable register (initial value `1 = active`; `stop1` is `write(0)`; sequential `stop2` is `read()` returning `1` on `true` / `0` on `false`).
+     - `stateright-history` independently detects the open `#80760` stale-read linearizability violation (`stop2` returns `1` strictly after `stop1`'s `write(0)` completed).
+   - **Audited Bisimulation / Symmetry Reduction (`TestSymmetryReductionBisimulationAudit`):**
+     - For the 2- and 3-thread race scenarios (`stop_race_69312`, `stop_race_heap_69312`, `reset_race_69312`, `stop_recv_race_3way`, `reset_recv_race_3way`, `select_unblock_heap_race`, `seq_stop_stop_80760`, `seq_stop_reset_80760`), exact schedule prefixes (`Steps`) are used as canonical keys so goroutines with differing stack-local variables (`pending`, `seq`) are never unsoundly merged.
+     - For the 9-runner concurrency scenarios (`ticker_concurrent_69880`, `timer_reset_concurrent_69969`), `CustomKey` collapses the Catalan tree by `(started, resets, done, when, throw)` (an exact bisimulation because `sys.TrailingZeros8(^v) == 8` depends solely on popcount `started - done`), audited directly against the unreduced exact-schedule graph at `K=4` in `TestSymmetryReductionBisimulationAudit`.
 
-### Layer B — Zero-Stateright Unmodified Toolchain Witness (`tests/repro_real_go_test.go`)
-- Runs directly on the completely unmodified **`go1.23.0`** binary (`GOTOOLCHAIN=go1.23.0 go test -v ./tests/...`) vs. **`go1.24.10`** (`go test -v ./tests/...`).
-- Confirms that the exact `#69312` `Stop()` and `Reset()` deadlocks discovered by Stateright-TL manifest in <0.25s on the real `go1.23.0` runtime and disappear on the fixed runtime.
+### Layer B — Zero-Stateright Unmodified Toolchain Witnesses (`tests/repro_real_go_test.go`)
+- `make repro-go123` (`GOTOOLCHAIN=go1.23.0`): reproduces `#69312` on both `Stop()` and `Reset()` in ~0.25s against unmodified Go 1.23.0.
+- `make repro-fixed` (`go1.24.10`): passes `#69312` checks in ~0.11s.
+- `make repro-80760` (`RUN_REPRO_80760=1` on `go1.24.10`): reproduces **open `golang/go#80760`** (`sequential t.Stop(); t.Stop()` returning `true, true`) in ~0.04s on unmodified Go 1.24.10!
 
 ## 3. Explicit Trust Boundary
 
@@ -59,7 +71,8 @@ We separate the problem cleanly into **two complementary layers**:
 
 No TLA+ specification is included in this repository so that independent TLA+/TLC modeling and A/B comparisons remain uncontaminated. Every Stateright-TL transition label maps directly to a concrete runtime synchronization boundary:
 
-- `runner:lock:t.mu` — `maybeRunChan` / `timers.run` acquires `t.mu`, sets `t.when = 0` (and sets `isSending` in CL 611496+), releases `t.mu`, and pauses right before `lock(&t.sendLock)`.
+- `runner:lock:t.mu` — `maybeRunChan` / `timers.run` acquires `t.mu`, sets `t.when = 0` (and sets/increments `isSending` in CL 611496+), releases `t.mu`, and pauses right before `lock(&t.sendLock)`.
 - `stopper:lock:t.sendLock` / `stopper:lock:t.mu` — `t.stop()` acquires `t.sendLock`, acquires `t.mu`, reads `t.when` (and `t.isSending`), increments `t.seq++`, releases both locks, and pauses before `timerchandrain`.
-- `runner:lock:t.sendLock` — `unlockAndRun` acquires `t.sendLock`, checks `t.seq != seq`, skips or performs `sendTime`, clears `isSending`, and releases `t.sendLock`.
+- `runner:lock:t.sendLock` — `unlockAndRun` acquires `t.sendLock`, decrements/clears `isSending`, checks `t.seq != seq`, skips or performs `sendTime`, and releases `t.sendLock`.
 - `stopper:timerchandrain` — `t.stop()` checks/drains `t.C`, returns `pending`, and if `!pending`, enters blocking `chanrecv(c, true)` (which deadlocks in `park:chanrecv` under `go1.23.0`).
+- `owner:between_stop1_stop2` / `owner:between_stop_and_reset` — boundary between sequential `t.Stop()` and second `t.Stop()` / `t.Reset(d)` where `CL 611496..CL 621616` still see `isSending > 0` from the already-voided firing (`golang/go#80760`).

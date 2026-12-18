@@ -40,20 +40,22 @@ type SimState struct {
 	Timer    rt.TimerSnapshot `json:"timer"`
 
 	// Scenario-level completion & outcome flags derived deterministically from replay.
-	AllDone      bool   `json:"all_done"`
-	Deadlocked   bool   `json:"deadlocked"`
-	StopDone     bool   `json:"stop_done,omitempty"`
-	StopResult   bool   `json:"stop_result,omitempty"`
-	ResetDone    bool   `json:"reset_done,omitempty"`
-	ResetResult  bool   `json:"reset_result,omitempty"`
-	RunnersStart int    `json:"runners_started,omitempty"`
-	RunnersDone  int    `json:"runners_done,omitempty"`
-	RunnersTotal int    `json:"runners_total,omitempty"`
-	ResetsDone   int    `json:"resets_done,omitempty"`
-	RecvDone     bool   `json:"recv_done,omitempty"`
-	RecvGotValue bool   `json:"recv_got_value,omitempty"`
-	RecvValSeq   uint64 `json:"recv_val_seq,omitempty"`
-	Diagnostic   string `json:"diagnostic,omitempty"`
+	AllDone        bool   `json:"all_done"`
+	Deadlocked     bool   `json:"deadlocked"`
+	StopDone       bool   `json:"stop_done,omitempty"`
+	StopResult     bool   `json:"stop_result,omitempty"`
+	SecondOpDone   bool   `json:"second_op_done,omitempty"`
+	SecondOpResult bool   `json:"second_op_result,omitempty"`
+	ResetDone      bool   `json:"reset_done,omitempty"`
+	ResetResult    bool   `json:"reset_result,omitempty"`
+	RunnersStart   int    `json:"runners_started,omitempty"`
+	RunnersDone    int    `json:"runners_done,omitempty"`
+	RunnersTotal   int    `json:"runners_total,omitempty"`
+	ResetsDone     int    `json:"resets_done,omitempty"`
+	RecvDone       bool   `json:"recv_done,omitempty"`
+	RecvGotValue   bool   `json:"recv_got_value,omitempty"`
+	RecvValSeq     uint64 `json:"recv_val_seq,omitempty"`
+	Diagnostic     string `json:"diagnostic,omitempty"`
 }
 
 // CanonicalKey uniquely identifies a SimState by its exact schedule prefix.
@@ -91,6 +93,9 @@ func (s SimState) ShortSummary() string {
 		s.Timer.ChanQCount, s.Timer.SendsDelivered, s.Timer.ValuesConsumed, s.Timer.DrainedCount,
 		strings.Join(parts, " "),
 	)
+	if s.SecondOpDone {
+		summary += fmt.Sprintf(" | op1=%v op2=%v", s.StopResult, s.SecondOpResult)
+	}
 	if s.Timer.ThrowMsg != "" {
 		summary += " | THROW=" + s.Timer.ThrowMsg
 	}
@@ -101,7 +106,7 @@ func (s SimState) ShortSummary() string {
 }
 
 // Harness defines how a scenario initializes a fresh runtime Instance and maps
-// abstract step codes onto scheduler thread steps (or virtual clock ticks).
+// abstract step codes onto scheduler thread steps.
 type Harness struct {
 	Revision string
 	Scenario string
@@ -110,8 +115,11 @@ type Harness struct {
 	// Optional bisimulation-sound state key override for symmetry-reduced multi-runner scenarios.
 	CustomKey func(SimState) string
 
+	// Optional action relabeler invoked after Apply(code) to include observed return values
+	// in action labels (used by bounded linearizability history checks via tools/histories.py).
+	LabelAfter func(prev SimState, rawAction string, next SimState) string
+
 	// Setup builds a fresh Scheduler + Instance and registers threads.
-	// It returns an optional step hook and post-replay state finalizer.
 	Build func(f rt.Factory) (*rtshim.Scheduler, rt.Instance, StepFunc, FinalizeFunc)
 }
 
@@ -223,8 +231,12 @@ func (h Harness) BuildModel() sr.Model[SimState] {
 				if err != nil {
 					return nil, err
 				}
+				action := ch.Action
+				if h.LabelAfter != nil {
+					action = h.LabelAfter(s, action, nextState)
+				}
 				out = append(out, sr.Transition[SimState]{
-					Action: ch.Action,
+					Action: action,
 					To:     nextState,
 				})
 			}
@@ -233,21 +245,23 @@ func (h Harness) BuildModel() sr.Model[SimState] {
 	}
 }
 
-// Scenario pairs a Stateright Model with safety/LTL and CTL AG EF properties.
+// Scenario pairs a Stateright Model with differential (both-engine) safety/LTL/AG-EF
+// properties and native Stateright-TL v0.4 CTL* branching-time properties.
 type Scenario struct {
-	Name          string
-	Description   string
-	Revision      rt.RevisionMeta
-	Model         sr.Model[SimState]
-	Properties    []sr.Property[SimState]
-	CTLProperties []sr.Property[SimState]
-	Limits        sr.Limits
-	Mode          sr.Mode
+	Name              string
+	Description       string
+	Revision          rt.RevisionMeta
+	Model             sr.Model[SimState]
+	Properties        []sr.Property[SimState] // Safety, LTL, and AlwaysReachable (AG EF) checked on `both`
+	CTLStarProperties []sr.Property[SimState] // Nested CTL* (`sr.CTLStar`) checked on `stateright-tl` v0.4
+	Limits            sr.Limits
+	Mode              sr.Mode
 }
 
 // RunScenario executes sc on the requested Stateright backend, verifies every
 // returned counterexample via Model.Replay, and optionally records SR_RECORD JSON.
-func RunScenario(ctx context.Context, sc Scenario, backend sr.Backend, recordPath string) (*sr.Report[SimState], time.Duration, error) {
+// When ctlStarOnly is true, it runs sc.CTLStarProperties on sr.TL.
+func RunScenario(ctx context.Context, sc Scenario, backend sr.Backend, recordPath string, ctlStarOnly bool) (*sr.Report[SimState], time.Duration, error) {
 	if recordPath != "" {
 		os.Setenv("SR_RECORD", recordPath)
 		defer os.Unsetenv("SR_RECORD")
@@ -261,8 +275,9 @@ func RunScenario(ctx context.Context, sc Scenario, backend sr.Backend, recordPat
 		opts.Mode = sr.Terminal
 	}
 	props := sc.Properties
-	if backend == sr.Upstream && len(sc.CTLProperties) > 0 {
-		props = append(slices.Clone(props), sc.CTLProperties...)
+	if ctlStarOnly {
+		opts.Backend = sr.TL
+		props = sc.CTLStarProperties
 	}
 	start := time.Now()
 	rep, err := sr.Check(ctx, sc.Model, opts, props...)
@@ -292,7 +307,7 @@ func PrintReport(sc Scenario, rep *sr.Report[SimState], elapsed time.Duration) {
 		if r.Reason != "" {
 			reason = " (" + r.Reason + ")"
 		}
-		fmt.Printf("  %-32s => %s%s\n", r.Name, r.Verdict, reason)
+		fmt.Printf("  %-36s => %s%s\n", r.Name, r.Verdict, reason)
 		if r.Verdict == sr.Violated && r.Trace != nil {
 			PrintTrace(*r.Trace)
 		}
