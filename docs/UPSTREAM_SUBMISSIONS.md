@@ -11,15 +11,15 @@ This document tracks upstream `golang/go` issues verified by `stateright-go-time
 | [`golang/go#69312`](https://github.com/golang/go/issues/69312) | Closed (Go 1.23.2 / 1.24) | `Stop`/`Reset` returns `false` while cancelling `unlockAndRun` → deadlock | Reproduced on `go1.23.0`; fixed in `CL 611496`+ | None (historical) |
 | [`golang/go#69880`](https://github.com/golang/go/issues/69880) | Closed (Go 1.23.3 / 1.24) | `Ticker` >8 concurrent firings crash (`uint8 isSending`) | Reproduced on `CL 611496`, `CL 617497`; fixed in `CL 620136`+ | None (historical) |
 | [`golang/go#69969`](https://github.com/golang/go/issues/69969) | Closed (Go 1.23.3 / 1.24) | `Timer` `Reset` >8 concurrent firings crash (`uint8 isSending`) | Reproduced on `CL 611496`–`CL 620136`; fixed in `CL 621616` | None (historical) |
-| [`golang/go#80760`](https://github.com/golang/go/issues/80760) | **Open** (Milestone Go 1.28) | Sequential `Stop(); Stop()` / `Stop(); Reset()` returns `true, true` | Reproduced on `CL 611496`–`CL 621616` & live `go1.24.10` (`0.04s`) | Post review comment below |
-| [`CL 811520`](https://go.dev/cl/811520) / PR [`#80762`](https://github.com/golang/go/pull/80762) | **Open** (`LUCI-TryBot+1`) | Proposed `sendSeq uintptr` fix for `#80760` | Fixes 1-firing `#80760`, **FAILS** 2-firing `Reset(now); <-t.C; Stop()/Reset()` | **Post review comment + CAS fix** |
-| Proposed [`patches/cl811520_cas_fix.patch`](../patches/cl811520_cas_fix.patch) | Candidate refinement | `sendSeq atomic.Uintptr` + `CompareAndSwap(seq, 0)` on commit | **PASSES 12/12 scenarios** (`both` + `AG EF` + `CTL*` + `stateright-history` 0/233 violations) | Ready to share on `#80760` |
+| [`golang/go#80760`](https://github.com/golang/go/issues/80760) | **Open** (Milestone Go 1.28) | Sequential `Stop(); Stop()` / `Stop(); Reset()` returns `true, true` | Reproduced on `CL 611496`–`CL 621616` & live `go1.24.10` (`0.04s`) | **Posted** ([comment](https://github.com/golang/go/issues/80760#issuecomment-7856586565), 2026-12-19) |
+| [`CL 811520`](https://go-review.googlesource.com/c/go/+/811520) / PR [`#80762`](https://github.com/golang/go/pull/80762) | **Open** (`LUCI-TryBot+1`) | Proposed `sendSeq uintptr` fix for `#80760` | Fixes 1-firing `#80760`, **FAILS** 2-firing `Reset(now); <-t.C; Stop()/Reset()` | Review comment posted on [`#80760`](https://github.com/golang/go/issues/80760#issuecomment-7856586565); optional short pointer on CL/PR |
+| Proposed [`patches/cl811520_cas_fix.patch`](../patches/cl811520_cas_fix.patch) | Candidate refinement | `sendSeq atomic.Uintptr` + `CompareAndSwap(seq, 0)` on commit | **PASSES 12/12 scenarios** (`both` + `AG EF` + `CTL*` + `stateright-history` 0/233 violations) | Shared in [`#80760`](https://github.com/golang/go/issues/80760#issuecomment-7856586565) |
 
 ---
 
-## Draft Comment for `golang/go#80760` (and Gerrit `CL 811520`)
+## Posted Comment on `golang/go#80760`
 
-> **Suggested venue:** Post on [`golang/go#80760`](https://github.com/golang/go/issues/80760) (which pings `@h2zi` and assignee `@prattmic`), and optionally leave a short pointer on Gerrit [`CL 811520`](https://go.dev/cl/811520) / PR [`#80762`](https://github.com/golang/go/pull/80762).
+> **Posted 2026-12-19:** [`https://github.com/golang/go/issues/80760#issuecomment-7856586565`](https://github.com/golang/go/issues/80760#issuecomment-7856586565)
 
 ```markdown
 Thanks @h2zi for tracking down this root cause and putting up CL 811520!
@@ -104,6 +104,9 @@ Interactive HTML counterexample trace for `CL 811520` is here: `evidence/cl81152
 
 ## Optional Short Cross-Link for Gerrit `CL 811520` / PR `#80762`
 
+- **Gerrit CL:** [`https://go-review.googlesource.com/c/go/+/811520`](https://go-review.googlesource.com/c/go/+/811520)
+- **GitHub PR mirror (auto-mirrored to Gerrit by GopherBot):** [`https://github.com/golang/go/pull/80762`](https://github.com/golang/go/pull/80762)
+
 ```markdown
-Left a review note on #80760 with a 2-firing counterexample against Patch Set 1 (`Reset(0); <-t.C; Reset(1*Hour)` with a paused prior `unlockAndRun` still holding `isSending > 0` while `sendSeq == t.seq` was never cleared on commit) and a 3-line `atomic.Uintptr` + `CompareAndSwap(seq, 0)` fix verified via Stateright-TL.
+Left a review note on https://github.com/golang/go/issues/80760#issuecomment-7856586565 with a 2-firing counterexample against Patch Set 1 (`Reset(0); <-t.C; Reset(1*Hour)` with a paused prior `unlockAndRun` still holding `isSending > 0` while `sendSeq == t.seq` was never cleared on commit) and a 3-line `atomic.Uintptr` + `CompareAndSwap(seq, 0)` fix verified via Stateright-TL.
 ```

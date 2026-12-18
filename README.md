@@ -15,7 +15,7 @@ Go 1.23 redesigned `time.Timer` and `time.Ticker` channels to be unbuffered (`GO
 5. **Unreported 2-firing bug in pending [`CL 811520`](https://go.dev/cl/811520) / PR [`#80762`](https://github.com/golang/go/pull/80762) (`LUCI-TryBot+1`)**: `CL 811520` adds a plain `t.sendSeq uintptr` stored under `t.mu` in `unlockAndRun`, which fixes single-firing `#80760`—**but never clears `t.sendSeq` when a firing commits under `t.sendLock`**. If a paused prior firing (`fire1`) keeps `t.isSending == 1 > 0` while a single sequential owner runs `t.Reset(now); <-t.C; t.Reset(future)` (or `t.Stop()`), gen-2 commits with `t.sendSeq == t.seq == 2` and delivers to `<-t.C`, yet the subsequent `Reset()`/`Stop()` still sees `isSending > 0 && sendSeq == t.seq` and **falsely returns `true` right after `<-t.C` returned** (13-hop counterexample)!
 6. **Verified Fix (`cl811520cas`, [`patches/cl811520_cas_fix.patch`](patches/cl811520_cas_fix.patch))**: Making `sendSeq` an `atomic.Uintptr` cleared via `t.sendSeq.CompareAndSwap(seq, 0)` under `t.sendLock` (plus skipping `t.seq == 0` on wrap) is the **only revision that passes all 12/12 Stateright scenarios (`73,262` states, `both` + `AG EF` + `CTL*`) AND achieves 233/233 linearizable paths (`0` violations) on `stateright-history`**.
 
-> Ready-to-post upstream review comment and tracking table: **[`docs/UPSTREAM_SUBMISSIONS.md`](docs/UPSTREAM_SUBMISSIONS.md)**
+> Upstream tracking & posted review comment ([`golang/go#80760#issuecomment-7856586565`](https://github.com/golang/go/issues/80760#issuecomment-7856586565)): **[`docs/UPSTREAM_SUBMISSIONS.md`](docs/UPSTREAM_SUBMISSIONS.md)**
 
 ---
 
